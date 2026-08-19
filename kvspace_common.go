@@ -432,7 +432,15 @@ func MkIndexRecursive(kv KVSpace, path string) {
 		if p != PathSep {
 			p += DirIndexSuf
 		}
-		if !dirExists(kv, p, n) {
+		listed := dirExists(kv, p, n)
+		exists := false
+		if got := kv.Get(p, []string{n + DirIndexSuf}); len(got) > 0 && !IsNone(got[0]) {
+			exists = true
+		}
+		if exists {
+			continue
+		}
+		if !listed {
 			kv.Set([]KVPair{{dir, NewIndex(nil)}})
 		}
 	}

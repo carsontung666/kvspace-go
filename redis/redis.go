@@ -44,6 +44,8 @@ type redisImpl struct {
 	rdb *goredis.Client
 }
 
+var _ kvspace.KVSpace = (*redisImpl)(nil)
+
 // ── 目录与路径工具 ────────────────────────────────────────────────────────────
 
 func isDir(path string) bool { return strings.HasSuffix(path, kvspace.DirIndexSuf) }

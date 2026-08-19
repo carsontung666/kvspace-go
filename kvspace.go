@@ -30,6 +30,10 @@ type KVSpace interface {
 	// ── 单点读写 ─────────────────────────────────────────────────────────
 	Get(prefix string, keys []string) []XValue //所有key共享prefix，key不含/；缺失返回xvalue（kind=null）
 	Set(pairs []KVPair) error                  // 写入并维护目录索引,pre路径如果不存在，则汇报异常
+	// Incr adds 1 to the integer at key and returns the new value.
+	// Absent starts at 1. Stored form is Char, matching existing counters.
+	// Concurrent callers on one space receive distinct values.
+	Incr(key string) (int64, error)
 
 	// ── 目录操作 ─────────────────────────────────────────────────────────
 	List(prefix string, expandExt bool) []string // 列出直接子项名；expandExt 合并 extindex 子项

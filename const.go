@@ -31,6 +31,8 @@ var (
 	ErrExtCollision        = errors.New("kvspace: ExtIndex local and extension children overlap")
 	ErrLinkTypeMismatch    = errors.New("kvspace: Link target 和 linkpath 类型不一致")
 	ErrLinkPathExists      = errors.New("kvspace: Link path already contains a non-link value")
+	ErrNotInteger          = errors.New("kvspace: incr target is not an integer")
+	ErrIncrOverflow        = errors.New("kvspace: incr overflow")
 )
 
 // ── XValueHead kind ──────────────────────────────────────────────────────────────

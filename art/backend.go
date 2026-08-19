@@ -202,6 +202,57 @@ func (b *backend) Set(pairs []kvspace.KVPair) error {
 	return validationErr
 }
 
+func (b *backend) Incr(key string) (int64, error) {
+	if err := b.begin(); err != nil {
+		return 0, err
+	}
+	defer b.end()
+	if err := kvspace.ValidAbsPath(key); err != nil {
+		return 0, err
+	}
+	if isDir(key) {
+		return 0, fmt.Errorf("%w: %s", kvspace.ErrDirMustEndWithSlash, key)
+	}
+
+	b.store.mu.Lock()
+	defer b.store.mu.Unlock()
+
+	resolved := b.resolvePathLocked(key)
+	indexes := make(indexCache)
+	defer b.flushIndexesLocked(indexes)
+
+	parent, name := parentName(resolved)
+	if err := b.ensureDirCachedLocked(parent, indexes); err != nil {
+		return 0, err
+	}
+	if err := b.checkExtTargetMutationLocked(resolved, indexes, nil, false); err != nil {
+		return 0, err
+	}
+	if err := b.checkExtMutationLocked(resolved, kvspace.ErrExtWrite, indexes); err != nil {
+		return 0, err
+	}
+
+	cur := kvspace.XValue(kvspace.None{})
+	if v, ok := b.valueLocked(resolved); ok {
+		cur = v
+	}
+	n, err := kvspace.ParseCounter(cur)
+	if err != nil {
+		return 0, fmt.Errorf("incr %s: %w", resolved, err)
+	}
+	if n == 1<<63-1 {
+		return 0, fmt.Errorf("incr %s: %w", resolved, kvspace.ErrIncrOverflow)
+	}
+	n++
+	encoded, _, err := encodeStoredValue(kvspace.CounterChar(n))
+	if err != nil {
+		return 0, err
+	}
+	b.store.tree.Insert([]byte(resolved), encoded)
+	b.addChildCachedLocked(parent, indexChild(resolved, name), indexes)
+	return n, nil
+}
+
 func (b *backend) List(prefix string, expandExt bool) []string {
 	b.mustBegin()
 	defer b.end()
