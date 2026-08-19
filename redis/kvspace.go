@@ -307,13 +307,7 @@ func (r *redisImpl) Set(pairs []kvspace.KVPair) error {
 	return err
 }
 
-// incrScript: one EVAL mkdir-p of ancestors, increments the Char counter
-// as a decimal string, and merges each path segment into its parent index.
-// Dirs are checked before the counter write. Returns the new value as a
-// string so int64 stays exact.
-//
-// KEYS[1]=counter KEYS[2]=parent KEYS[3]=grandparent ... KEYS[#]=/
-// ARGV[i] = name of KEYS[i] inside KEYS[i+1]
+// KEYS[1]=counter KEYS[2:]=ancestors rootward; ARGV[i] names KEYS[i] in KEYS[i+1].
 const incrScript = `
 local function u32le(n)
   local b1 = n % 256; n = math.floor(n / 256)

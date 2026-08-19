@@ -1408,37 +1408,6 @@ func (q *notifyQueue) push(value []byte) {
 	q.mu.Unlock()
 }
 
-func (q *notifyQueue) pop(timeout time.Duration, cancel <-chan struct{}) ([]byte, bool) {
-	var timer *time.Timer
-	var timeoutC <-chan time.Time
-	if timeout > 0 {
-		timer = time.NewTimer(timeout)
-		timeoutC = timer.C
-		defer timer.Stop()
-	}
-
-	for {
-		q.mu.Lock()
-		if n := len(q.values); n > 0 {
-			value := q.values[n-1]
-			q.values[n-1] = nil
-			q.values = q.values[:n-1]
-			q.mu.Unlock()
-			return cloneBytes(value), true
-		}
-		wake := q.wake
-		q.mu.Unlock()
-
-		select {
-		case <-wake:
-		case <-timeoutC:
-			return nil, false
-		case <-cancel:
-			return nil, false
-		}
-	}
-}
-
 func (q *notifyQueue) clear() {
 	q.mu.Lock()
 	for i := range q.values {

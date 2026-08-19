@@ -6,8 +6,7 @@ import (
 	"strings"
 )
 
-// ParseCounter reads the integer a later Incr would increment.
-// None is 0. Only Char of digits [0-9]+ is a counter.
+// ParseCounter: None is 0; only Char of digits [0-9]+.
 func ParseCounter(v XValue) (int64, error) {
 	if IsNone(v) {
 		return 0, nil
@@ -38,7 +37,6 @@ func digitCounter(s string) bool {
 	return true
 }
 
-// ValidAbsPath is the Incr/Set path gate. Relative keys are not counters.
 func ValidAbsPath(path string) error {
 	if path == "" || path[0] != PathSep[0] || strings.Contains(path, "//") {
 		return fmt.Errorf("%w: %q", ErrInvalidPath, path)
@@ -59,8 +57,6 @@ func ValidAbsPath(path string) error {
 	return nil
 }
 
-// CounterChar is the stored form of an Incr result. Existing NextSeq counters
-// are Char, so Incr must keep writing Char rather than int64.
 func CounterChar(n int64) XValue {
 	return NewChar(strconv.FormatInt(n, 10))
 }

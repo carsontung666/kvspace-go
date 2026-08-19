@@ -69,8 +69,6 @@ func TestExpire(t *testing.T) {
 				t.Fatal("sibling dir contents must survive Expire of the file")
 			}
 
-			// Expire owner DisConn must not cancel reap: a second Conn
-			// on the same named store still sees the key vanish.
 			var reader kvspace.KVSpace = kv
 			if strings.HasPrefix(dsn, "art://") {
 				other := kvspace.Conn(dsn)

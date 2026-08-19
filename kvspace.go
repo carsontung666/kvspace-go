@@ -30,14 +30,8 @@ type KVSpace interface {
 	// ── 单点读写 ─────────────────────────────────────────────────────────
 	Get(prefix string, keys []string) []XValue //所有key共享prefix，key不含/；缺失返回xvalue（kind=null）
 	Set(pairs []KVPair) error                  // 写入并维护目录索引,pre路径如果不存在，则汇报异常
-	// Incr adds 1 to the integer at key and returns the new value.
-	// Absent starts at 1. Stored form is Char, matching existing counters.
-	// Concurrent callers on one space receive distinct values.
-	Incr(key string) (int64, error)
-	// Expire makes key vanish after d. Get still returns it until then.
-	// The parent index drops the name immediately so a high-rate writer
-	// cannot grow a directory without bound. Missing key or d<=0 is an error.
-	Expire(key string, d time.Duration) error
+	Incr(key string) (int64, error)            // +1, absent starts at 1, stored as Char
+	Expire(key string, d time.Duration) error  // drop from List now; Get until d; d<=0 or missing is an error
 
 	// ── 目录操作 ─────────────────────────────────────────────────────────
 	List(prefix string, expandExt bool) []string // 列出直接子项名；expandExt 合并 extindex 子项
@@ -45,12 +39,9 @@ type KVSpace interface {
 	DelTree(prefix string) error                 // 递归删除；prefix 本身是链接则只删链接
 
 	// ── 变更通知 ─────────────────────────────────────────────────────────
-	Notify(key string, val XValue) error            // 投递一次性通知信号
-	Watch(key string, timeout time.Duration) XValue // 阻塞等待通知
-	// WatchAny waits for a Notify on any of keys and returns that key
-	// plus its value. Timeout or a closed conn: "", None. Empty keys panic.
-	// Only the delivered queue is consumed; the others stay queued.
-	WatchAny(keys []string, timeout time.Duration) (key string, val XValue)
+	Notify(key string, val XValue) error                                    // 投递一次性通知信号
+	Watch(key string, timeout time.Duration) XValue                         // 阻塞等待通知
+	WatchAny(keys []string, timeout time.Duration) (key string, val XValue) // first Notify; empty keys panic
 
 	// ── 目录创建 ─────────────────────────────────────────────────────────
 	Mkindex(path string) error // 递归创建目录，类似 mkdir -p；path 须以 / 结尾
