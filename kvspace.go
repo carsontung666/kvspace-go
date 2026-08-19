@@ -30,6 +30,8 @@ type KVSpace interface {
 	// ── 单点读写 ─────────────────────────────────────────────────────────
 	Get(prefix string, keys []string) []XValue //所有key共享prefix，key不含/；缺失返回xvalue（kind=null）
 	Set(pairs []KVPair) error                  // 写入并维护目录索引,pre路径如果不存在，则汇报异常
+	Incr(key string) (int64, error)            // +1, absent starts at 1, stored as Char
+	Expire(key string, d time.Duration) error  // drop from List now; Get until d; d<=0 or missing is an error
 
 	// ── 目录操作 ─────────────────────────────────────────────────────────
 	List(prefix string, expandExt bool) []string // 列出直接子项名；expandExt 合并 extindex 子项
@@ -37,8 +39,9 @@ type KVSpace interface {
 	DelTree(prefix string) error                 // 递归删除；prefix 本身是链接则只删链接
 
 	// ── 变更通知 ─────────────────────────────────────────────────────────
-	Notify(key string, val XValue) error            // 投递一次性通知信号
-	Watch(key string, timeout time.Duration) XValue // 阻塞等待通知
+	Notify(key string, val XValue) error                                    // 投递一次性通知信号
+	Watch(key string, timeout time.Duration) XValue                         // 阻塞等待通知
+	WatchAny(keys []string, timeout time.Duration) (key string, val XValue) // first Notify; empty keys panic
 
 	// ── 目录创建 ─────────────────────────────────────────────────────────
 	Mkindex(path string) error // 递归创建目录，类似 mkdir -p；path 须以 / 结尾

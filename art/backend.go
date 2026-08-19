@@ -29,8 +29,9 @@ func Conn(addr string) kvspace.KVSpace {
 	s := namedStores[addr]
 	if s == nil {
 		s = &store{
-			exts:   make(map[string]string),
-			queues: make(map[string]*notifyQueue),
+			exts:      make(map[string]string),
+			queues:    make(map[string]*notifyQueue),
+			deadlines: make(map[string]time.Time),
 		}
 		namedStores[addr] = s
 	}
@@ -62,8 +63,9 @@ type store struct {
 	exts map[string]string
 	refs int
 
-	queuesMu sync.Mutex
-	queues   map[string]*notifyQueue
+	queuesMu  sync.Mutex
+	queues    map[string]*notifyQueue
+	deadlines map[string]time.Time
 }
 
 type backend struct {
@@ -191,6 +193,7 @@ func (b *backend) Set(pairs []kvspace.KVPair) error {
 				}
 			} else {
 				b.store.tree.Insert([]byte(resolved), pair.encoded)
+				delete(b.store.deadlines, resolved)
 			}
 			b.addChildCachedLocked(parent, indexChild(resolved, name), indexes)
 		}
@@ -200,6 +203,100 @@ func (b *backend) Set(pairs []kvspace.KVPair) error {
 		return applyErr
 	}
 	return validationErr
+}
+
+func (b *backend) Incr(key string) (int64, error) {
+	if err := b.begin(); err != nil {
+		return 0, err
+	}
+	defer b.end()
+	if err := kvspace.ValidAbsPath(key); err != nil {
+		return 0, err
+	}
+	if isDir(key) {
+		return 0, fmt.Errorf("%w: %s", kvspace.ErrDirMustEndWithSlash, key)
+	}
+
+	b.store.mu.Lock()
+	defer b.store.mu.Unlock()
+
+	resolved := b.resolvePathLocked(key)
+	indexes := make(indexCache)
+	defer b.flushIndexesLocked(indexes)
+
+	parent, name := parentName(resolved)
+	if err := b.ensureDirCachedLocked(parent, indexes); err != nil {
+		return 0, err
+	}
+	if err := b.checkExtTargetMutationLocked(resolved, indexes, nil, false); err != nil {
+		return 0, err
+	}
+	if err := b.checkExtMutationLocked(resolved, kvspace.ErrExtWrite, indexes); err != nil {
+		return 0, err
+	}
+
+	cur := kvspace.XValue(kvspace.None{})
+	if v, ok := b.valueLocked(resolved); ok {
+		cur = v
+	}
+	n, err := kvspace.ParseCounter(cur)
+	if err != nil {
+		return 0, fmt.Errorf("incr %s: %w", resolved, err)
+	}
+	if n == 1<<63-1 {
+		return 0, fmt.Errorf("incr %s: %w", resolved, kvspace.ErrIncrOverflow)
+	}
+	n++
+	encoded, _, err := encodeStoredValue(kvspace.CounterChar(n))
+	if err != nil {
+		return 0, err
+	}
+	b.store.tree.Insert([]byte(resolved), encoded)
+	b.addChildCachedLocked(parent, indexChild(resolved, name), indexes)
+	delete(b.store.deadlines, resolved)
+	return n, nil
+}
+
+func (b *backend) Expire(key string, d time.Duration) error {
+	if err := b.begin(); err != nil {
+		return err
+	}
+	defer b.end()
+	if err := kvspace.ValidAbsPath(key); err != nil {
+		return err
+	}
+	if isDir(key) {
+		return fmt.Errorf("%w: %s", kvspace.ErrDirMustEndWithSlash, key)
+	}
+	if d <= 0 {
+		return kvspace.ErrExpireTTL
+	}
+
+	b.store.mu.Lock()
+	defer b.store.mu.Unlock()
+
+	resolved := b.resolvePathLocked(key)
+	if b.expiredLocked(resolved) {
+		b.purgeExpiredLocked(resolved)
+		return kvspace.ErrExpireMissing
+	}
+	if _, ok := b.valueLocked(resolved); !ok {
+		return kvspace.ErrExpireMissing
+	}
+	b.store.deadlines[resolved] = time.Now().Add(d)
+	parent, name := parentName(resolved)
+	b.removeChildLocked(parent, indexChild(resolved, name))
+	go b.reapAfter(resolved, d)
+	return nil
+}
+
+func (b *backend) reapAfter(key string, d time.Duration) {
+	time.Sleep(d)
+	b.store.mu.Lock()
+	defer b.store.mu.Unlock()
+	if b.expiredLocked(key) {
+		b.purgeExpiredLocked(key)
+	}
 }
 
 func (b *backend) List(prefix string, expandExt bool) []string {
@@ -306,6 +403,7 @@ func (b *backend) DelTree(prefix string) error {
 		}
 		b.store.tree.Delete(key)
 		delete(b.store.exts, path)
+		delete(b.store.deadlines, path)
 	}
 	if validate && len(b.store.exts) != 0 {
 		if err := b.validateExtTargetsLocked(); err != nil {
@@ -354,16 +452,91 @@ func (b *backend) Notify(key string, val kvspace.XValue) error {
 }
 
 func (b *backend) Watch(key string, timeout time.Duration) kvspace.XValue {
+	_, v := b.WatchAny([]string{key}, timeout)
+	return v
+}
+
+func (b *backend) WatchAny(keys []string, timeout time.Duration) (string, kvspace.XValue) {
 	b.mustBegin()
 	defer b.end()
-	mustValidPath(key)
-	resolved, queue := b.resolvedQueue(key)
-	data, ok := queue.pop(timeout, b.done)
-	b.releaseQueue(resolved, queue)
-	if !ok {
-		return kvspace.None{}
+	if len(keys) == 0 {
+		panic("kvspace: WatchAny requires at least one key")
 	}
-	return kvspace.DecodeXValueHead(data).Decode()
+	type item struct {
+		orig, resolved string
+		queue          *notifyQueue
+	}
+	items := make([]item, 0, len(keys))
+	seen := map[string]bool{}
+	for _, k := range keys {
+		mustValidPath(k)
+		resolved, q := b.resolvedQueue(k)
+		if seen[resolved] {
+			b.releaseQueue(resolved, q)
+			continue
+		}
+		seen[resolved] = true
+		items = append(items, item{k, resolved, q})
+	}
+	defer func() {
+		for _, it := range items {
+			b.releaseQueue(it.resolved, it.queue)
+		}
+	}()
+
+	var timeoutC <-chan time.Time
+	if timeout > 0 {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		timeoutC = timer.C
+	}
+
+	for {
+		wakes := make([]<-chan struct{}, len(items))
+		for i, it := range items {
+			it.queue.mu.Lock()
+			if n := len(it.queue.values); n > 0 {
+				value := it.queue.values[n-1]
+				it.queue.values[n-1] = nil
+				it.queue.values = it.queue.values[:n-1]
+				it.queue.mu.Unlock()
+				return it.orig, kvspace.DecodeXValueHead(value).Decode()
+			}
+			wakes[i] = it.queue.wake
+			it.queue.mu.Unlock()
+		}
+
+		merged := make(chan struct{})
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		for _, w := range wakes {
+			wg.Add(1)
+			go func(w <-chan struct{}) {
+				defer wg.Done()
+				select {
+				case <-w:
+					select {
+					case merged <- struct{}{}:
+					case <-stop:
+					}
+				case <-stop:
+				}
+			}(w)
+		}
+		select {
+		case <-merged:
+			close(stop)
+			wg.Wait()
+		case <-timeoutC:
+			close(stop)
+			wg.Wait()
+			return "", kvspace.None{}
+		case <-b.done:
+			close(stop)
+			wg.Wait()
+			return "", kvspace.None{}
+		}
+	}
 }
 
 func (b *backend) Mkindex(path string) error {
@@ -530,6 +703,7 @@ func (b *backend) Clear() error {
 	defer b.store.mu.Unlock()
 	b.store.tree = radixTree{}
 	b.store.exts = make(map[string]string)
+	b.store.deadlines = make(map[string]time.Time)
 
 	b.store.queuesMu.Lock()
 	for key, queue := range b.store.queues {
@@ -549,7 +723,15 @@ func (b *backend) DisConn() error {
 		defer b.lifeMu.Unlock()
 		namedStoresMu.Lock()
 		b.store.refs--
+		last := b.store.refs == 0
 		namedStoresMu.Unlock()
+		if last {
+			b.store.mu.Lock()
+			for k := range b.store.deadlines {
+				b.purgeExpiredLocked(k)
+			}
+			b.store.mu.Unlock()
+		}
 	})
 	return nil
 }
@@ -574,6 +756,7 @@ func (b *backend) delResolvedLocked(resolved string) error {
 	}
 	b.store.tree.Delete([]byte(resolved))
 	delete(b.store.exts, resolved)
+	delete(b.store.deadlines, resolved)
 	if protectExts && hadValue && len(b.store.exts) != 0 {
 		kind, _, _ := encodedValueParts(oldValue)
 		if bytes.Equal(kind, []byte(kvspace.KindIndex)) || bytes.Equal(kind, []byte(kvspace.KindLinkIndex)) {
@@ -676,6 +859,16 @@ func (b *backend) ensureSingleDirCachedLocked(parent, name, path string, indexes
 		b.addChildCachedLocked(parent, indexChild(path, name), indexes)
 	}
 	return nil
+}
+
+func (b *backend) expiredLocked(key string) bool {
+	t, ok := b.store.deadlines[key]
+	return ok && !t.After(time.Now())
+}
+
+func (b *backend) purgeExpiredLocked(key string) {
+	delete(b.store.deadlines, key)
+	b.store.tree.Delete([]byte(key))
 }
 
 func (b *backend) valueLocked(key string) (kvspace.XValue, bool) {
@@ -1213,37 +1406,6 @@ func (q *notifyQueue) push(value []byte) {
 	close(q.wake)
 	q.wake = make(chan struct{})
 	q.mu.Unlock()
-}
-
-func (q *notifyQueue) pop(timeout time.Duration, cancel <-chan struct{}) ([]byte, bool) {
-	var timer *time.Timer
-	var timeoutC <-chan time.Time
-	if timeout > 0 {
-		timer = time.NewTimer(timeout)
-		timeoutC = timer.C
-		defer timer.Stop()
-	}
-
-	for {
-		q.mu.Lock()
-		if n := len(q.values); n > 0 {
-			value := q.values[n-1]
-			q.values[n-1] = nil
-			q.values = q.values[:n-1]
-			q.mu.Unlock()
-			return cloneBytes(value), true
-		}
-		wake := q.wake
-		q.mu.Unlock()
-
-		select {
-		case <-wake:
-		case <-timeoutC:
-			return nil, false
-		case <-cancel:
-			return nil, false
-		}
-	}
 }
 
 func (q *notifyQueue) clear() {

@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -306,6 +307,267 @@ func (r *redisImpl) Set(pairs []kvspace.KVPair) error {
 	return err
 }
 
+// KEYS[1]=counter KEYS[2:]=ancestors rootward; ARGV[i] names KEYS[i] in KEYS[i+1].
+const incrScript = `
+local function u32le(n)
+  local b1 = n % 256; n = math.floor(n / 256)
+  local b2 = n % 256; n = math.floor(n / 256)
+  local b3 = n % 256; n = math.floor(n / 256)
+  return string.char(b1, b2, b3, n % 256)
+end
+local function read_u32le(s, off)
+  local b1, b2, b3, b4 = string.byte(s, off, off + 3)
+  return b1 + b2 * 256 + b3 * 65536 + b4 * 16777216
+end
+local function tlv_encode(kind, raw, al)
+  return string.char(#kind) .. kind .. u32le(al) .. u32le(#raw) .. raw
+end
+local function tlv_decode(data)
+  if not data or #data < 9 then return nil end
+  local klen = string.byte(data, 1)
+  if #data < 1 + klen + 8 then return nil end
+  local kind = string.sub(data, 2, 1 + klen)
+  local rawlen = read_u32le(data, 6 + klen)
+  local raw = string.sub(data, 10 + klen, 9 + klen + rawlen)
+  return kind, raw
+end
+local function is_digits(s)
+  if not s or #s == 0 then return false end
+  for i = 1, #s do
+    local c = string.byte(s, i)
+    if c < 48 or c > 57 then return false end
+  end
+  return true
+end
+local function inc_digits(s)
+  local t = {string.byte(s, 1, #s)}
+  local carry = 1
+  for i = #t, 1, -1 do
+    local d = t[i] - 48 + carry
+    if d >= 10 then
+      t[i] = 48
+      carry = 1
+    else
+      t[i] = 48 + d
+      carry = 0
+      break
+    end
+  end
+  if carry == 1 then
+    return '1' .. string.char(unpack(t))
+  end
+  return string.char(unpack(t))
+end
+local function has_child(raw, name)
+  if raw == '' then return false end
+  for part in string.gmatch(raw, '[^\n]+') do
+    if part == name then return true end
+  end
+  return false
+end
+
+local function strip_zeros(s)
+  while #s > 1 and string.sub(s, 1, 1) == '0' do
+    s = string.sub(s, 2)
+  end
+  return s
+end
+local function merge(dir, name)
+  local data = redis.call('GET', dir)
+  if not data then
+    redis.call('SET', dir, tlv_encode('index', name, 1))
+    return
+  end
+  local kind, raw = tlv_decode(data)
+  if kind ~= 'index' and kind ~= 'extindex' then
+    return redis.error_reply('incr parent is not a directory')
+  end
+  if has_child(raw, name) then return end
+  if raw == '' then
+    redis.call('SET', dir, tlv_encode(kind, name, 1))
+  else
+    redis.call('SET', dir, tlv_encode(kind, raw .. '\n' .. name, 1))
+  end
+end
+
+for i = #KEYS, 2, -1 do
+  local data = redis.call('GET', KEYS[i])
+  if data then
+    local kind = tlv_decode(data)
+    if kind ~= 'index' and kind ~= 'extindex' then
+      return redis.error_reply('incr parent is not a directory')
+    end
+  else
+    redis.call('SET', KEYS[i], tlv_encode('index', '', 1))
+  end
+end
+
+local key = KEYS[1]
+local data = redis.call('GET', key)
+local body
+if not data then
+  body = '1'
+else
+  local kind, raw = tlv_decode(data)
+  if kind ~= 'string' or not is_digits(raw) then
+    return redis.error_reply('incr target is not an integer')
+  end
+  raw = strip_zeros(raw)
+  if #raw > 19 or (#raw == 19 and raw >= '9223372036854775807') then
+    return redis.error_reply('incr overflow')
+  end
+  body = inc_digits(raw)
+end
+redis.call('SET', key, tlv_encode('string', body, #body))
+
+for i = 1, #ARGV do
+  merge(KEYS[i + 1], ARGV[i])
+end
+return body
+`
+
+func (r *redisImpl) Incr(key string) (int64, error) {
+	ctx := bg
+	if err := kvspace.ValidAbsPath(key); err != nil {
+		return 0, err
+	}
+	if isDir(key) {
+		return 0, fmt.Errorf("%w: %s", kvspace.ErrDirMustEndWithSlash, key)
+	}
+	resolved := r.resolvePath(ctx, key)
+	parent, name := parentName(resolved)
+	if err := r.refuseExtOnly(ctx, parent, name, resolved); err != nil {
+		return 0, err
+	}
+
+	keys := []string{resolved}
+	args := []any{}
+	cur := resolved
+	for {
+		p, n := parentName(cur)
+		if isDir(cur) {
+			n += kvspace.DirIndexSuf
+		}
+		keys = append(keys, p)
+		args = append(args, n)
+		if p == kvspace.PathSep {
+			break
+		}
+		cur = p
+	}
+
+	raw, err := r.rdb.Eval(ctx, incrScript, keys, args...).Text()
+	if err != nil {
+		if strings.Contains(err.Error(), "not an integer") {
+			return 0, fmt.Errorf("incr %s: %w", resolved, kvspace.ErrNotInteger)
+		}
+		if strings.Contains(err.Error(), "not a directory") {
+			return 0, fmt.Errorf("incr %s: %w", resolved, kvspace.ErrNotDir)
+		}
+		if strings.Contains(err.Error(), "overflow") {
+			return 0, fmt.Errorf("incr %s: %w", resolved, kvspace.ErrIncrOverflow)
+		}
+		return 0, fmt.Errorf("incr %s: %w", resolved, err)
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("incr %s: %w", resolved, err)
+	}
+	return n, nil
+}
+
+func (r *redisImpl) Expire(key string, d time.Duration) error {
+	ctx := bg
+	if err := kvspace.ValidAbsPath(key); err != nil {
+		return err
+	}
+	if isDir(key) {
+		return fmt.Errorf("%w: %s", kvspace.ErrDirMustEndWithSlash, key)
+	}
+	if d <= 0 {
+		return kvspace.ErrExpireTTL
+	}
+	resolved := r.resolvePath(ctx, key)
+	n, err := r.rdb.Exists(ctx, resolved).Result()
+	if err != nil {
+		return fmt.Errorf("expire %s: %w", resolved, err)
+	}
+	if n == 0 {
+		return kvspace.ErrExpireMissing
+	}
+	if err := r.rdb.PExpire(ctx, resolved, d).Err(); err != nil {
+		return fmt.Errorf("expire %s: %w", resolved, err)
+	}
+	parent, name := parentName(resolved)
+	pipe := r.rdb.Pipeline()
+	r.removeChildExact(ctx, pipe, parent, name)
+	if _, err := pipe.Exec(ctx); err != nil {
+		return fmt.Errorf("expire %s: %w", resolved, err)
+	}
+	return nil
+}
+
+func (r *redisImpl) removeChildExact(ctx context.Context, pipe goredis.Pipeliner, parent, name string) {
+	data, err := r.rdb.Get(ctx, parent).Bytes()
+	if err != nil {
+		if err == goredis.Nil {
+			return
+		}
+		panic(fmt.Errorf("%w: removeChildExact %s/%s err=%v", kvspace.ErrGet, parent, name, err))
+	}
+	v := kvspace.DecodeXValueHead(data).Decode()
+	switch v := v.(type) {
+	case kvspace.Index:
+		nodes := v.Children()
+		if len(nodes) == 1 && nodes[0] == "" {
+			nodes = nil
+		}
+		filtered := make([]string, 0, len(nodes))
+		for _, n := range nodes {
+			if n != name {
+				filtered = append(filtered, n)
+			}
+		}
+		pipe.Set(ctx, parent, kvspace.NewIndex(filtered).Encode(), 0)
+	case kvspace.ExtIndex:
+		filtered := make([]string, 0, len(v.Children()))
+		for _, c := range v.Children() {
+			if c != name {
+				filtered = append(filtered, c)
+			}
+		}
+		pipe.Set(ctx, parent, kvspace.NewExtIndex(filtered, v.ExtPath()).Encode(), 0)
+	default:
+		panic(fmt.Sprintf("removeChildExact: unexpected kind %s", v.Kind()))
+	}
+}
+
+func (r *redisImpl) refuseExtOnly(ctx context.Context, parent, name, resolved string) error {
+	data, err := r.rdb.Get(ctx, parent).Bytes()
+	if err != nil {
+		return nil
+	}
+	head := kvspace.DecodeXValueHead(data)
+	if head.Kind != kvspace.KindExtIndex {
+		return nil
+	}
+	if _, err := r.rdb.Get(ctx, resolved).Bytes(); err == nil {
+		return nil
+	}
+	extT := kvspace.DecodeExtIndex(head.Raw).ExtPath()
+	for _, n := range r.readDirIndex(ctx, parent) {
+		if n == name {
+			return nil
+		}
+	}
+	for _, n := range r.readDirIndex(ctx, extT) {
+		if n == name {
+			return fmt.Errorf("%w: %s", kvspace.ErrExtWrite, resolved)
+		}
+	}
+	return nil
+}
+
 // ── List ──────────────────────────────────────────────────────────────────────
 
 func (r *redisImpl) List(prefix string, expandExt bool) []string {
@@ -438,13 +700,35 @@ func (r *redisImpl) Notify(key string, val kvspace.XValue) error {
 }
 
 func (r *redisImpl) Watch(key string, timeout time.Duration) kvspace.XValue {
-	ctx := bg
-	resolved := r.resolvePath(ctx, key)
-	results, err := r.rdb.BLPop(ctx, timeout, notifyPrefix+resolved).Result()
-	if err != nil || len(results) < 2 {
-		return kvspace.None{}
+	_, v := r.WatchAny([]string{key}, timeout)
+	return v
+}
+
+func (r *redisImpl) WatchAny(keys []string, timeout time.Duration) (string, kvspace.XValue) {
+	if len(keys) == 0 {
+		panic("kvspace: WatchAny requires at least one key")
 	}
-	return kvspace.DecodeXValueHead([]byte(results[1])).Decode()
+	ctx := bg
+	rkeys := make([]string, 0, len(keys))
+	back := make(map[string]string, len(keys))
+	seen := map[string]bool{}
+	for _, k := range keys {
+		if err := kvspace.ValidAbsPath(k); err != nil {
+			panic(err)
+		}
+		rk := notifyPrefix + r.resolvePath(ctx, k)
+		if seen[rk] {
+			continue
+		}
+		seen[rk] = true
+		rkeys = append(rkeys, rk)
+		back[rk] = k
+	}
+	results, err := r.rdb.BLPop(ctx, timeout, rkeys...).Result()
+	if err != nil || len(results) < 2 {
+		return "", kvspace.None{}
+	}
+	return back[results[0]], kvspace.DecodeXValueHead([]byte(results[1])).Decode()
 }
 
 // ── Link ──────────────────────────────────────────────────────────────────────
