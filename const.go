@@ -33,6 +33,8 @@ var (
 	ErrLinkPathExists      = errors.New("kvspace: Link path already contains a non-link value")
 	ErrNotInteger          = errors.New("kvspace: incr target is not an integer")
 	ErrIncrOverflow        = errors.New("kvspace: incr overflow")
+	ErrExpireMissing       = errors.New("kvspace: expire target is missing")
+	ErrExpireTTL           = errors.New("kvspace: expire duration must be positive")
 )
 
 // ── XValueHead kind ──────────────────────────────────────────────────────────────

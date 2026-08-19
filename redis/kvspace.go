@@ -482,6 +482,72 @@ func (r *redisImpl) Incr(key string) (int64, error) {
 	return n, nil
 }
 
+func (r *redisImpl) Expire(key string, d time.Duration) error {
+	ctx := bg
+	if err := kvspace.ValidAbsPath(key); err != nil {
+		return err
+	}
+	if isDir(key) {
+		return fmt.Errorf("%w: %s", kvspace.ErrDirMustEndWithSlash, key)
+	}
+	if d <= 0 {
+		return kvspace.ErrExpireTTL
+	}
+	resolved := r.resolvePath(ctx, key)
+	n, err := r.rdb.Exists(ctx, resolved).Result()
+	if err != nil {
+		return fmt.Errorf("expire %s: %w", resolved, err)
+	}
+	if n == 0 {
+		return kvspace.ErrExpireMissing
+	}
+	if err := r.rdb.PExpire(ctx, resolved, d).Err(); err != nil {
+		return fmt.Errorf("expire %s: %w", resolved, err)
+	}
+	parent, name := parentName(resolved)
+	pipe := r.rdb.Pipeline()
+	r.removeChildExact(ctx, pipe, parent, name)
+	if _, err := pipe.Exec(ctx); err != nil {
+		return fmt.Errorf("expire %s: %w", resolved, err)
+	}
+	return nil
+}
+
+func (r *redisImpl) removeChildExact(ctx context.Context, pipe goredis.Pipeliner, parent, name string) {
+	data, err := r.rdb.Get(ctx, parent).Bytes()
+	if err != nil {
+		if err == goredis.Nil {
+			return
+		}
+		panic(fmt.Errorf("%w: removeChildExact %s/%s err=%v", kvspace.ErrGet, parent, name, err))
+	}
+	v := kvspace.DecodeXValueHead(data).Decode()
+	switch v := v.(type) {
+	case kvspace.Index:
+		nodes := v.Children()
+		if len(nodes) == 1 && nodes[0] == "" {
+			nodes = nil
+		}
+		filtered := make([]string, 0, len(nodes))
+		for _, n := range nodes {
+			if n != name {
+				filtered = append(filtered, n)
+			}
+		}
+		pipe.Set(ctx, parent, kvspace.NewIndex(filtered).Encode(), 0)
+	case kvspace.ExtIndex:
+		filtered := make([]string, 0, len(v.Children()))
+		for _, c := range v.Children() {
+			if c != name {
+				filtered = append(filtered, c)
+			}
+		}
+		pipe.Set(ctx, parent, kvspace.NewExtIndex(filtered, v.ExtPath()).Encode(), 0)
+	default:
+		panic(fmt.Sprintf("removeChildExact: unexpected kind %s", v.Kind()))
+	}
+}
+
 func (r *redisImpl) refuseExtOnly(ctx context.Context, parent, name, resolved string) error {
 	data, err := r.rdb.Get(ctx, parent).Bytes()
 	if err != nil {

@@ -34,6 +34,10 @@ type KVSpace interface {
 	// Absent starts at 1. Stored form is Char, matching existing counters.
 	// Concurrent callers on one space receive distinct values.
 	Incr(key string) (int64, error)
+	// Expire makes key vanish after d. Get still returns it until then.
+	// The parent index drops the name immediately so a high-rate writer
+	// cannot grow a directory without bound. Missing key or d<=0 is an error.
+	Expire(key string, d time.Duration) error
 
 	// ── 目录操作 ─────────────────────────────────────────────────────────
 	List(prefix string, expandExt bool) []string // 列出直接子项名；expandExt 合并 extindex 子项

@@ -29,8 +29,9 @@ func Conn(addr string) kvspace.KVSpace {
 	s := namedStores[addr]
 	if s == nil {
 		s = &store{
-			exts:   make(map[string]string),
-			queues: make(map[string]*notifyQueue),
+			exts:      make(map[string]string),
+			queues:    make(map[string]*notifyQueue),
+			deadlines: make(map[string]time.Time),
 		}
 		namedStores[addr] = s
 	}
@@ -62,8 +63,9 @@ type store struct {
 	exts map[string]string
 	refs int
 
-	queuesMu sync.Mutex
-	queues   map[string]*notifyQueue
+	queuesMu  sync.Mutex
+	queues    map[string]*notifyQueue
+	deadlines map[string]time.Time
 }
 
 type backend struct {
@@ -191,6 +193,7 @@ func (b *backend) Set(pairs []kvspace.KVPair) error {
 				}
 			} else {
 				b.store.tree.Insert([]byte(resolved), pair.encoded)
+				delete(b.store.deadlines, resolved)
 			}
 			b.addChildCachedLocked(parent, indexChild(resolved, name), indexes)
 		}
@@ -250,7 +253,50 @@ func (b *backend) Incr(key string) (int64, error) {
 	}
 	b.store.tree.Insert([]byte(resolved), encoded)
 	b.addChildCachedLocked(parent, indexChild(resolved, name), indexes)
+	delete(b.store.deadlines, resolved)
 	return n, nil
+}
+
+func (b *backend) Expire(key string, d time.Duration) error {
+	if err := b.begin(); err != nil {
+		return err
+	}
+	defer b.end()
+	if err := kvspace.ValidAbsPath(key); err != nil {
+		return err
+	}
+	if isDir(key) {
+		return fmt.Errorf("%w: %s", kvspace.ErrDirMustEndWithSlash, key)
+	}
+	if d <= 0 {
+		return kvspace.ErrExpireTTL
+	}
+
+	b.store.mu.Lock()
+	defer b.store.mu.Unlock()
+
+	resolved := b.resolvePathLocked(key)
+	if b.expiredLocked(resolved) {
+		b.purgeExpiredLocked(resolved)
+		return kvspace.ErrExpireMissing
+	}
+	if _, ok := b.valueLocked(resolved); !ok {
+		return kvspace.ErrExpireMissing
+	}
+	b.store.deadlines[resolved] = time.Now().Add(d)
+	parent, name := parentName(resolved)
+	b.removeChildLocked(parent, indexChild(resolved, name))
+	go b.reapAfter(resolved, d)
+	return nil
+}
+
+func (b *backend) reapAfter(key string, d time.Duration) {
+	time.Sleep(d)
+	b.store.mu.Lock()
+	defer b.store.mu.Unlock()
+	if b.expiredLocked(key) {
+		b.purgeExpiredLocked(key)
+	}
 }
 
 func (b *backend) List(prefix string, expandExt bool) []string {
@@ -357,6 +403,7 @@ func (b *backend) DelTree(prefix string) error {
 		}
 		b.store.tree.Delete(key)
 		delete(b.store.exts, path)
+		delete(b.store.deadlines, path)
 	}
 	if validate && len(b.store.exts) != 0 {
 		if err := b.validateExtTargetsLocked(); err != nil {
@@ -581,6 +628,7 @@ func (b *backend) Clear() error {
 	defer b.store.mu.Unlock()
 	b.store.tree = radixTree{}
 	b.store.exts = make(map[string]string)
+	b.store.deadlines = make(map[string]time.Time)
 
 	b.store.queuesMu.Lock()
 	for key, queue := range b.store.queues {
@@ -600,7 +648,15 @@ func (b *backend) DisConn() error {
 		defer b.lifeMu.Unlock()
 		namedStoresMu.Lock()
 		b.store.refs--
+		last := b.store.refs == 0
 		namedStoresMu.Unlock()
+		if last {
+			b.store.mu.Lock()
+			for k := range b.store.deadlines {
+				b.purgeExpiredLocked(k)
+			}
+			b.store.mu.Unlock()
+		}
 	})
 	return nil
 }
@@ -625,6 +681,7 @@ func (b *backend) delResolvedLocked(resolved string) error {
 	}
 	b.store.tree.Delete([]byte(resolved))
 	delete(b.store.exts, resolved)
+	delete(b.store.deadlines, resolved)
 	if protectExts && hadValue && len(b.store.exts) != 0 {
 		kind, _, _ := encodedValueParts(oldValue)
 		if bytes.Equal(kind, []byte(kvspace.KindIndex)) || bytes.Equal(kind, []byte(kvspace.KindLinkIndex)) {
@@ -727,6 +784,16 @@ func (b *backend) ensureSingleDirCachedLocked(parent, name, path string, indexes
 		b.addChildCachedLocked(parent, indexChild(path, name), indexes)
 	}
 	return nil
+}
+
+func (b *backend) expiredLocked(key string) bool {
+	t, ok := b.store.deadlines[key]
+	return ok && !t.After(time.Now())
+}
+
+func (b *backend) purgeExpiredLocked(key string) {
+	delete(b.store.deadlines, key)
+	b.store.tree.Delete([]byte(key))
 }
 
 func (b *backend) valueLocked(key string) (kvspace.XValue, bool) {
