@@ -452,16 +452,91 @@ func (b *backend) Notify(key string, val kvspace.XValue) error {
 }
 
 func (b *backend) Watch(key string, timeout time.Duration) kvspace.XValue {
+	_, v := b.WatchAny([]string{key}, timeout)
+	return v
+}
+
+func (b *backend) WatchAny(keys []string, timeout time.Duration) (string, kvspace.XValue) {
 	b.mustBegin()
 	defer b.end()
-	mustValidPath(key)
-	resolved, queue := b.resolvedQueue(key)
-	data, ok := queue.pop(timeout, b.done)
-	b.releaseQueue(resolved, queue)
-	if !ok {
-		return kvspace.None{}
+	if len(keys) == 0 {
+		panic("kvspace: WatchAny requires at least one key")
 	}
-	return kvspace.DecodeXValueHead(data).Decode()
+	type item struct {
+		orig, resolved string
+		queue          *notifyQueue
+	}
+	items := make([]item, 0, len(keys))
+	seen := map[string]bool{}
+	for _, k := range keys {
+		mustValidPath(k)
+		resolved, q := b.resolvedQueue(k)
+		if seen[resolved] {
+			b.releaseQueue(resolved, q)
+			continue
+		}
+		seen[resolved] = true
+		items = append(items, item{k, resolved, q})
+	}
+	defer func() {
+		for _, it := range items {
+			b.releaseQueue(it.resolved, it.queue)
+		}
+	}()
+
+	var timeoutC <-chan time.Time
+	if timeout > 0 {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		timeoutC = timer.C
+	}
+
+	for {
+		wakes := make([]<-chan struct{}, len(items))
+		for i, it := range items {
+			it.queue.mu.Lock()
+			if n := len(it.queue.values); n > 0 {
+				value := it.queue.values[n-1]
+				it.queue.values[n-1] = nil
+				it.queue.values = it.queue.values[:n-1]
+				it.queue.mu.Unlock()
+				return it.orig, kvspace.DecodeXValueHead(value).Decode()
+			}
+			wakes[i] = it.queue.wake
+			it.queue.mu.Unlock()
+		}
+
+		merged := make(chan struct{})
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		for _, w := range wakes {
+			wg.Add(1)
+			go func(w <-chan struct{}) {
+				defer wg.Done()
+				select {
+				case <-w:
+					select {
+					case merged <- struct{}{}:
+					case <-stop:
+					}
+				case <-stop:
+				}
+			}(w)
+		}
+		select {
+		case <-merged:
+			close(stop)
+			wg.Wait()
+		case <-timeoutC:
+			close(stop)
+			wg.Wait()
+			return "", kvspace.None{}
+		case <-b.done:
+			close(stop)
+			wg.Wait()
+			return "", kvspace.None{}
+		}
+	}
 }
 
 func (b *backend) Mkindex(path string) error {

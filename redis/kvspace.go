@@ -706,13 +706,35 @@ func (r *redisImpl) Notify(key string, val kvspace.XValue) error {
 }
 
 func (r *redisImpl) Watch(key string, timeout time.Duration) kvspace.XValue {
-	ctx := bg
-	resolved := r.resolvePath(ctx, key)
-	results, err := r.rdb.BLPop(ctx, timeout, notifyPrefix+resolved).Result()
-	if err != nil || len(results) < 2 {
-		return kvspace.None{}
+	_, v := r.WatchAny([]string{key}, timeout)
+	return v
+}
+
+func (r *redisImpl) WatchAny(keys []string, timeout time.Duration) (string, kvspace.XValue) {
+	if len(keys) == 0 {
+		panic("kvspace: WatchAny requires at least one key")
 	}
-	return kvspace.DecodeXValueHead([]byte(results[1])).Decode()
+	ctx := bg
+	rkeys := make([]string, 0, len(keys))
+	back := make(map[string]string, len(keys))
+	seen := map[string]bool{}
+	for _, k := range keys {
+		if err := kvspace.ValidAbsPath(k); err != nil {
+			panic(err)
+		}
+		rk := notifyPrefix + r.resolvePath(ctx, k)
+		if seen[rk] {
+			continue
+		}
+		seen[rk] = true
+		rkeys = append(rkeys, rk)
+		back[rk] = k
+	}
+	results, err := r.rdb.BLPop(ctx, timeout, rkeys...).Result()
+	if err != nil || len(results) < 2 {
+		return "", kvspace.None{}
+	}
+	return back[results[0]], kvspace.DecodeXValueHead([]byte(results[1])).Decode()
 }
 
 // ── Link ──────────────────────────────────────────────────────────────────────

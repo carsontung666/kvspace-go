@@ -47,6 +47,10 @@ type KVSpace interface {
 	// ── 变更通知 ─────────────────────────────────────────────────────────
 	Notify(key string, val XValue) error            // 投递一次性通知信号
 	Watch(key string, timeout time.Duration) XValue // 阻塞等待通知
+	// WatchAny waits for a Notify on any of keys and returns that key
+	// plus its value. Timeout or a closed conn: "", None. Empty keys panic.
+	// Only the delivered queue is consumed; the others stay queued.
+	WatchAny(keys []string, timeout time.Duration) (key string, val XValue)
 
 	// ── 目录创建 ─────────────────────────────────────────────────────────
 	Mkindex(path string) error // 递归创建目录，类似 mkdir -p；path 须以 / 结尾
